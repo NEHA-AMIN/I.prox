@@ -24,6 +24,10 @@ type LiveCoords = { lat: number; lng: number } | null;
 
 const EARTH_RADIUS_M = 6371000;
 
+// The radar viewport represents this many real-world meters across its radius.
+// 30 m ≈ Bluetooth range — friends in the same room always appear spread out.
+const RADAR_RANGE_M = 30;
+
 function haversine(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const toRad = (d: number) => (d * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
@@ -34,15 +38,26 @@ function haversine(lat1: number, lng1: number, lat2: number, lng2: number): numb
   return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function bearing(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const toDeg = (r: number) => (r * 180) / Math.PI;
-  const φ1 = toRad(lat1);
-  const φ2 = toRad(lat2);
-  const Δλ = toRad(lng2 - lng1);
-  const y = Math.sin(Δλ) * Math.cos(φ2);
-  const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
-  return toDeg(Math.atan2(y, x));
+// Simple angle from self → friend using raw lat/lng diff (correct for room-scale).
+// atan2(Δlng, Δlat) gives clockwise-from-north bearing, same as Haversine bearing
+// but avoids floating-point collapse when the numbers are nearly identical.
+function roomBearing(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  return Math.atan2(lng2 - lng1, lat2 - lat1);
+}
+
+// Deterministic per-user scatter used when GPS reports < 1 m separation
+// (identical indoor coordinates). Hash the user's ID into a stable angle so
+// the pin stays in the same place across re-renders instead of jumping.
+function jitterOffset(userId: string, radiusPx: number): { x: number; y: number } {
+  let hash = 0;
+  for (let i = 0; i < userId.length; i++) {
+    hash = userId.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  // Spread evenly around the ring at ~60 % of the radar radius so pins are
+  // clearly visible but not pushed to the edge.
+  const angle = (Math.abs(hash) % 628) / 100; // 0 – 2π
+  const r = radiusPx * 0.6;
+  return { x: Math.sin(angle) * r, y: -Math.cos(angle) * r };
 }
 
 function getInitials(name: string): string {
@@ -144,7 +159,7 @@ export function ProximityMap({
     return () => observer.disconnect();
   }, []);
 
-  // Compute pin positions — uses liveCoords first, DB self as fallback
+  // Compute pin positions — fixed 30 m viewport so room-scale separation is always visible.
   useEffect(() => {
     if (containerSize.w === 0 || containerSize.h === 0) return;
     const refLat = liveCoords?.lat ?? self?.lat ?? null;
@@ -154,31 +169,42 @@ export function ProximityMap({
     const cx = containerSize.w / 2;
     const cy = containerSize.h / 2;
 
-    const projections: { id: string; dist: number; bearingDeg: number }[] = [];
-    users.forEach((u) => {
-      if (u.id === sessionId || u.lat == null || u.lng == null) return;
-      projections.push({
-        id: u.id,
-        dist: haversine(refLat, refLng, u.lat, u.lng),
-        bearingDeg: bearing(refLat, refLng, u.lat, u.lng),
-      });
-    });
+    // Radar visual radius in pixels (70 % of the shorter screen dimension).
+    const radarPx = Math.min(containerSize.w, containerSize.h) * 0.35;
 
-    const maxRadiusPx = Math.min(containerSize.w, containerSize.h) * 0.35;
-    const maxDist = Math.max(...projections.map((p) => p.dist), 5);
-    const pxPerMeter = Math.max(maxRadiusPx / maxDist, maxRadiusPx / 50);
-    const effectivePxPerMeter = Math.min(pxPerMeter, maxRadiusPx / 5);
+    // Fixed scale: RADAR_RANGE_M real metres maps to radarPx pixels.
+    // This means a friend 2 m away lands ~(2/30)*radarPx pixels from centre —
+    // clearly visible even on a 375 px wide phone (≈ 8 px per metre).
+    const pxPerMetre = radarPx / RADAR_RANGE_M;
 
     const positions: Record<string, PinPos> = {};
     positions[sessionId] = { x: cx, y: cy };
 
-    projections.forEach(({ id, dist, bearingDeg }) => {
-      const distPx = Math.min(dist * effectivePxPerMeter, maxRadiusPx);
-      const rad = (bearingDeg * Math.PI) / 180;
-      positions[id] = {
-        x: cx + Math.sin(rad) * distPx,
-        y: cy - Math.cos(rad) * distPx,
-      };
+    users.forEach((u) => {
+      if (u.id === sessionId || u.lat == null || u.lng == null) return;
+
+      const distM = haversine(refLat, refLng, u.lat, u.lng);
+
+      let dx: number;
+      let dy: number;
+
+      if (distM < 1) {
+        // GPS is reporting < 1 m separation (identical indoor coordinates).
+        // Use a deterministic jitter so each friend appears at a stable,
+        // unique position instead of collapsing onto the centre dot.
+        const jitter = jitterOffset(u.id, radarPx);
+        dx = jitter.x;
+        dy = jitter.y;
+      } else {
+        // Normal path: Haversine distance + atan2 bearing.
+        // Cap at the radar edge so nobody flies off-screen.
+        const distPx = Math.min(distM * pxPerMetre, radarPx);
+        const angle = roomBearing(refLat, refLng, u.lat, u.lng);
+        dx = Math.sin(angle) * distPx;
+        dy = -Math.cos(angle) * distPx;
+      }
+
+      positions[u.id] = { x: cx + dx, y: cy + dy };
     });
 
     setPinPositions(positions);
@@ -192,11 +218,13 @@ export function ProximityMap({
     (u) => u.id !== sessionId && u.lat != null && u.lng != null
   );
 
+  const radarPx = Math.min(containerSize.w || 0, containerSize.h || 0) * 0.35;
+
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-background">
       {/* Map canvas background */}
       <div ref={containerRef} className="absolute inset-0">
-        <MapBackground />
+        <MapBackground radarPx={radarPx} />
       </div>
 
       {/* Pins layer */}
@@ -298,7 +326,12 @@ export function ProximityMap({
   );
 }
 
-function MapBackground() {
+// Ring labels correspond to the fixed 30 m radar viewport.
+// radarPx = 35 % of min(w, h). On a 390 px wide phone that's ~136 px.
+// Rings at 25 %, 50 %, 75 %, 100 % of radarPx → 7.5 m, 15 m, 22.5 m, 30 m.
+const RING_FRACTIONS = [0.25, 0.5, 0.75, 1.0] as const;
+
+function MapBackground({ radarPx }: { radarPx: number }) {
   return (
     <div className="absolute inset-0">
       <div className="absolute inset-0 bg-gradient-to-b from-background via-background to-secondary/30" />
@@ -313,13 +346,26 @@ function MapBackground() {
         }}
       />
       <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-        {[60, 120, 200, 300, 450].map((size, i) => (
-          <div
-            key={size}
-            className="absolute rounded-full border border-primary/10"
-            style={{ width: size, height: size, left: -size / 2, top: -size / 2, opacity: 1 - i * 0.15 }}
-          />
-        ))}
+        {RING_FRACTIONS.map((frac, i) => {
+          const size = radarPx > 0 ? radarPx * 2 * frac : [60, 120, 200, 300][i];
+          const isOuter = frac === 1.0;
+          return (
+            <div key={frac} className="absolute" style={{ width: size, height: size, left: -size / 2, top: -size / 2 }}>
+              <div
+                className="absolute inset-0 rounded-full border border-primary/10"
+                style={{ opacity: 0.4 + frac * 0.3 }}
+              />
+              {isOuter && radarPx > 0 && (
+                <span
+                  className="absolute text-[9px] font-medium text-primary/40 select-none"
+                  style={{ top: '50%', right: -24, transform: 'translateY(-50%)' }}
+                >
+                  30m
+                </span>
+              )}
+            </div>
+          );
+        })}
         <div className="absolute left-1/2 top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2">
           <div className="absolute inset-0 rounded-full bg-primary/40 pulse-ring" />
           <div className="absolute inset-0 rounded-full bg-primary/60" />
