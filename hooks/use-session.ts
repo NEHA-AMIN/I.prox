@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase, supabaseConfigured, type ProxUser } from '@/lib/supabase';
+import type { DiagState, StepStatus } from '@/components/diagnostics-bar';
 
 const STORAGE_KEY = 'iprox_session';
 const STALE_MS = 2 * 60 * 1000; // 2 minutes
@@ -22,6 +23,9 @@ function getSessionId(): string {
   return id;
 }
 
+// ---------------------------------------------------------------------------
+// useSession
+// ---------------------------------------------------------------------------
 export function useSession() {
   const [session, setSession] = useState<SessionState | null>(null);
   const [hydrated, setHydrated] = useState(false);
@@ -57,12 +61,11 @@ export function useSession() {
 
   const startWatch = useCallback((id: string, name: string) => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) return;
-    if (watchIdRef.current !== null) return; // already watching
+    if (watchIdRef.current !== null) return;
 
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude } = pos.coords;
-        // Always write explicit lat/lng — never null.
         if (supabaseConfigured) {
           supabase.from('prox_users').upsert({
             id,
@@ -94,12 +97,8 @@ export function useSession() {
       const trimmed = name.trim() || 'Anonymous';
       localStorage.setItem('iprox_name', trimmed);
       localStorage.setItem('iprox_public', 'true');
-      setSession((s) => (s ? { ...s, name: trimmed, isPublic: true } : s));
 
       if (supabaseConfigured) {
-        // Write the initial row WITH coordinates if we have them — eliminates
-        // the race condition where a null-lat row was written before watchPosition
-        // resolved its first fix.
         await supabase.from('prox_users').upsert({
           id: session.id,
           name: trimmed,
@@ -110,7 +109,8 @@ export function useSession() {
         });
       }
 
-      // Start continuous GPS watch for ongoing coordinate updates.
+      // Set state AFTER the DB write so ProximityMap mounts with the row already written.
+      setSession((s) => (s ? { ...s, name: trimmed, isPublic: true } : s));
       startWatch(session.id, trimmed);
     },
     [session, startWatch]
@@ -160,44 +160,121 @@ export function useSession() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// useActiveUsers  — now also returns a DiagState for the diagnostics panel
+// ---------------------------------------------------------------------------
 export function useActiveUsers(sessionId: string | undefined) {
   const [users, setUsers] = useState<ProxUser[]>([]);
   const [self, setSelf] = useState<ProxUser | null>(null);
 
-  useEffect(() => {
-    // Don't start the subscription until we have a real session ID.
-    // This prevents a stale subscription from mounting with `undefined`
-    // and never re-subscribing when the real ID becomes available.
+  // ── Diagnostics state ──────────────────────────────────────────────────
+  const [diag, setDiag] = useState<DiagState>({
+    supabaseConfig: supabaseConfigured ? 'ok' : 'error',
+    dbFetch: 'pending',
+    realtimeSub: 'pending',
+    gps: 'pending',
+    dbWrite: 'pending',
+    selfInDb: 'pending',
+  });
+
+  // Helpers to patch individual keys without clobbering everything else
+  const patchDiag = useCallback((patch: Partial<DiagState>) => {
+    setDiag((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // GPS status is updated by ProximityMap via a callback we expose.
+  // Keeping it here means page.tsx only needs to thread one diag object.
+  const reportGps = useCallback(
+    (status: StepStatus, coords?: { lat: number; lng: number }, error?: string) => {
+      patchDiag({ gps: status, gpsCoords: coords, gpsError: error });
+    },
+    [patchDiag]
+  );
+
+  const refetch = useCallback(async () => {
     if (!sessionId || !supabaseConfigured) return;
+    const { data, error } = await supabase
+      .from('prox_users')
+      .select('*')
+      .order('last_seen', { ascending: false });
+
+    if (error) {
+      patchDiag({ dbFetch: 'error', dbFetchError: error.message });
+      return;
+    }
+    if (!data) return;
+
+    const now = Date.now();
+    const records = data as ProxUser[];
+    const isActive = (u: ProxUser) =>
+      now - new Date(u.last_seen).getTime() < STALE_MS && u.role === 'public';
+
+    const selfRecord = records.find((u) => u.id === sessionId);
+    const selfActive = selfRecord && isActive(selfRecord);
+    setSelf(selfActive ? selfRecord : null);
+    setUsers(records.filter((u) => u.id !== sessionId && isActive(u)));
+
+    patchDiag({
+      dbFetch: 'ok',
+      selfInDb: selfActive ? 'ok' : 'warn',
+    });
+  }, [sessionId, patchDiag]);
+
+  useEffect(() => {
+    if (!sessionId || !supabaseConfigured) {
+      if (!supabaseConfigured) {
+        patchDiag({
+          supabaseConfig: 'error',
+          dbFetch: 'error',
+          dbFetchError: 'NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY missing',
+          realtimeSub: 'error',
+          realtimeSubError: 'No Supabase credentials',
+          dbWrite: 'error',
+          dbWriteError: 'No Supabase credentials',
+          selfInDb: 'error',
+        });
+      }
+      return;
+    }
 
     let cancelled = false;
 
     const isActive = (u: ProxUser) =>
-      Date.now() - new Date(u.last_seen).getTime() < STALE_MS &&
-      u.role === 'public';
+      Date.now() - new Date(u.last_seen).getTime() < STALE_MS && u.role === 'public';
 
     const fetchInitial = async () => {
-      const { data } = await supabase
+      patchDiag({ dbFetch: 'pending' });
+      const { data, error } = await supabase
         .from('prox_users')
         .select('*')
         .order('last_seen', { ascending: false });
-      if (cancelled || !data) return;
+
+      if (cancelled) return;
+
+      if (error) {
+        patchDiag({ dbFetch: 'error', dbFetchError: error.message });
+        return;
+      }
+      if (!data) return;
 
       const records = data as ProxUser[];
-      // Seed self from the DB snapshot — this is what provides the reference
-      // lat/lng for the Haversine projection even before a subscription UPDATE.
       const selfRecord = records.find((u) => u.id === sessionId);
-      if (selfRecord && isActive(selfRecord)) {
-        setSelf(selfRecord);
-      }
+      const selfActive = selfRecord && isActive(selfRecord);
+
+      if (selfActive) setSelf(selfRecord);
       setUsers(records.filter((u) => u.id !== sessionId && isActive(u)));
+
+      patchDiag({
+        dbFetch: 'ok',
+        selfInDb: selfActive ? 'ok' : 'warn',
+      });
     };
 
     fetchInitial();
 
-    // Subscribe to ALL events (INSERT, UPDATE, DELETE) on prox_users.
-    // Supabase requires REPLICA IDENTITY FULL on the table to receive
-    // full `old` row data on UPDATE/DELETE — see the migration.
+    // Realtime subscription
+    patchDiag({ realtimeSub: 'pending' });
+
     const channel = supabase
       .channel(`prox_users_${sessionId}`)
       .on(
@@ -205,6 +282,8 @@ export function useActiveUsers(sessionId: string | undefined) {
         { event: '*', schema: 'public', table: 'prox_users' },
         (payload) => {
           const now = Date.now();
+          // Mark realtime as healthy each time an event arrives
+          patchDiag({ realtimeSub: 'ok', lastRealtimeEvent: new Date().toISOString() });
 
           if (payload.eventType === 'DELETE') {
             const oldUser = payload.old as Partial<ProxUser>;
@@ -219,24 +298,30 @@ export function useActiveUsers(sessionId: string | undefined) {
           const stale = now - new Date(user.last_seen).getTime() > STALE_MS;
 
           if (user.id === sessionId) {
-            // Keep self in sync so refLat/refLng for radar projection stays
-            // up to date as our own GPS updates come in.
-            setSelf(!stale && user.role === 'public' ? user : null);
+            const active = !stale && user.role === 'public';
+            setSelf(active ? user : null);
+            patchDiag({ selfInDb: active ? 'ok' : 'warn' });
           } else {
             setUsers((prev) => {
               const without = prev.filter((u) => u.id !== user.id);
-              if (!stale && user.role === 'public') {
-                return [...without, user];
-              }
+              if (!stale && user.role === 'public') return [...without, user];
               return without;
             });
           }
         }
       )
-      .subscribe();
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') {
+          patchDiag({ realtimeSub: 'ok' });
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          patchDiag({
+            realtimeSub: 'error',
+            realtimeSubError: err?.message ?? `Channel ${status.toLowerCase()}`,
+          });
+        }
+      });
 
-    // Periodic stale-user cleanup: purge from local state every 30s,
-    // and hard-delete DB rows older than 5 minutes.
+    // Periodic stale-user cleanup
     const interval = setInterval(async () => {
       const now = Date.now();
       setUsers((prev) =>
@@ -254,7 +339,7 @@ export function useActiveUsers(sessionId: string | undefined) {
       supabase.removeChannel(channel);
       clearInterval(interval);
     };
-  }, [sessionId]);  // Re-run only when sessionId changes (undefined → real ID)
+  }, [sessionId, patchDiag]);
 
-  return { users, self };
+  return { users, self, refetch, diag, reportGps };
 }

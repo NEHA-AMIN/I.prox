@@ -6,7 +6,7 @@ import { ProximityMap } from '@/components/proximity-map';
 
 export default function Home() {
   const { session, hydrated, goPublic, goPrivate } = useSession();
-  const { users, self } = useActiveUsers(session?.id);
+  const { users, self, refetch, diag, reportGps } = useActiveUsers(session?.id);
 
   if (!hydrated || !session) {
     return (
@@ -25,11 +25,13 @@ export default function Home() {
       users={users}
       self={self}
       sessionId={session.id}
+      sessionName={session.name}
       isPublic={session.isPublic}
+      diag={diag}
+      onMount={refetch}
+      reportGps={reportGps}
       onTogglePublic={(next) => {
         if (next) {
-          // Re-toggling public from the map: request a fresh GPS fix so we
-          // don't write a null-lat row again (same path as onboarding).
           if (typeof navigator !== 'undefined' && navigator.geolocation) {
             navigator.geolocation.getCurrentPosition(
               (pos) => {
@@ -38,11 +40,7 @@ export default function Home() {
                   lng: pos.coords.longitude,
                 });
               },
-              () => {
-                // Permission denied or error — go public without coords,
-                // watchPosition will fill them in on next fix.
-                goPublic(session.name);
-              },
+              () => { goPublic(session.name); },
               { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
             );
           } else {
